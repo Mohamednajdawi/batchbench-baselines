@@ -1,8 +1,21 @@
-# BatchBench: CS-ARM-BN ensemble + per-plate optimal transport
+# BatchBench: feature model + CS-ARM-BN ensemble + per-plate optimal transport
 
 Submission for the [BatchBench / JUMP-CP leaderboard](https://huggingface.co/spaces/ai-lab-jku/jumpcp-challenge).
 
-**No training, no pretrained weights beyond the organisers' released CS-ARM-BN checkpoints.**
+**No new training.** Two released models are combined: the organisers' CS-ARM-BN checkpoints and the
+hand-crafted-feature model of the Otsu-LDA-Boosting entry (CC-BY-4.0, see `third_party/probst/NOTICE.md`).
+`BB_MODE=cnn` gives the CNN-only variant (submitted as CS-ARM-BN-PlateOT).
+
+## Ensemble (default)
+
+- **Feature model** (unchanged #3 pipeline): 308 features per 250px tile (Otsu nuclei/cell
+  compartments, band-pass, spots, LBP, GLCM, channel correlations), per-plate robust z,
+  per-source/layout whitening, plate routing with EM recheck, LDA + gradient boosting.
+- **CNN**: 3 CS-ARM-BN checkpoints x 4 flips, per-plate BatchNorm with negative controls.
+- **Fusion per plate** (log space), using the feature model's routing:
+  control plates 50/50; target plates feature model only (the Routed-Compartment-Stack notes
+  report that a CNN adds nothing on the 301-class route).
+- **Per-plate Sinkhorn balancing** of the fused posteriors (below).
 Nothing from sources 4, 6, 9 or 13 is used for training, pre-training or model selection.
 
 ## Method
@@ -43,6 +56,8 @@ docker build -t batchbench-plate-ot .
 ```
 
 ## Credits
+
+Feature model: Sánchez, Topf, Probst, batchbench-simple v0.0.2, https://doi.org/10.5281/zenodo.24593447 (CC-BY-4.0).
 
 Network code and checkpoints: ml-jku/batchbench-baselines (BatchBench organisers).
 Plate-layout observations also reported by the Routed-Compartment-Stack entry (dehaenw).

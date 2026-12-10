@@ -169,3 +169,55 @@ def _selftest() -> None:
 
 if __name__ == "__main__":
     _selftest()
+
+
+# ---------------------------------------------------------------------------
+# Ensemble: hand-crafted-feature model (#3 entry, CC-BY-4.0) + CS-ARM-BN CNNs
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EnsembleConfig:
+    cnn_weight_control: float = 0.5  # log-space weight of the CNN on control plates
+    cnn_weight_target: float = 0.0   # #2's notes: a CNN adds ~nothing on target plates
+    prior_alpha: float = 1.0         # prior correction for the CNN on target plates
+    ot_iters: int = 50
+    ot_tau: float = 1.0
+    ot_strength: float = 1.0
+
+
+def ensemble_postprocess(feat_probs: np.ndarray, cnn_probs: np.ndarray, metadata,
+                         cfg: EnsembleConfig | None = None, return_debug: bool = False):
+    """Combine the two models per plate, then balance each plate with OT.
+
+    The feature model has already routed every plate (target layout or control
+    layout, including its EM recheck); that routing is read back from where its
+    probability mass lies and is used as authoritative."""
+    cfg = cfg or EnsembleConfig()
+    target, poscon, tcounts = load_label_sets()
+    tgt_only = np.setdiff1d(target, poscon)
+    log_prior_t = np.log(tcounts / tcounts.sum())
+    lf = np.log(np.clip(feat_probs, 1e-30, None)).astype(np.float64)
+    lc = np.log(np.clip(cnn_probs, 1e-30, None)).astype(np.float64)
+    out = np.zeros((len(feat_probs), NUM_CLASSES), dtype=np.float32)
+    debug = []
+    for rows in plate_groups(metadata):
+        n = len(rows)
+        is_target = feat_probs[np.ix_(rows, tgt_only)].sum(1).mean() > 0.5
+        if is_target:
+            labels = target
+            a = _log_softmax_rows(lf[np.ix_(rows, labels)])
+            b = _log_softmax_rows(lc[np.ix_(rows, labels)] - cfg.prior_alpha * log_prior_t)
+            w = cfg.cnn_weight_target
+        else:
+            labels = poscon
+            a = _log_softmax_rows(lf[np.ix_(rows, labels)])
+            b = _log_softmax_rows(lc[np.ix_(rows, labels)])
+            w = cfg.cnn_weight_control
+        lq = _log_softmax_rows((1 - w) * a + w * b)
+        if cfg.ot_iters > 0 and n > 1:
+            col_mass = np.full(len(labels), n / len(labels))
+            g = sinkhorn_columns(lq, col_mass, cfg.ot_iters, cfg.ot_tau, cfg.ot_strength)
+            lq = _log_softmax_rows(lq / cfg.ot_tau + g)
+        out[np.ix_(rows, labels)] = np.exp(lq).astype(np.float32)
+        debug.append((n, "target" if is_target else "control"))
+    return (out, debug) if return_debug else out

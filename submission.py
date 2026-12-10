@@ -1,4 +1,6 @@
-"""BatchBench submission: CS-ARM-BN x3 + flip TTA + plate-level OT post-processing.
+"""BatchBench submission: feature model (#3, CC-BY-4.0) + CS-ARM-BN x3 ensemble + plate OT.
+
+Set BB_MODE=cnn to run the CNN-only variant (CS-ARM-BN-PlateOT).
 
 Network part: the three CS-ARM-BN ResNet-18 checkpoints released by the
 organisers (ml-jku/batchbench-baselines; trained on the eight public training
@@ -26,7 +28,9 @@ import torch
 from data_loading import TransformedImageDataset, make_data_loader
 from image_transforms import create_image_transform
 from model import NUM_CLASSES, create_resnet
-from plate_ot import PostConfig, postprocess
+from plate_ot import EnsembleConfig, PostConfig, ensemble_postprocess, postprocess
+
+PROBST_DIR = SUBMISSION_DIR / "third_party" / "probst"
 
 CHECKPOINTS = [SUBMISSION_DIR / "models" / f"cs_arm_bn_{s}.pt" for s in (0, 42, 645)]
 BATCH_SIZE = 256
@@ -41,6 +45,31 @@ POST = PostConfig(
     ot_tau=float(os.environ.get("BB_OT_TAU", "1.0")),
     ot_strength=float(os.environ.get("BB_OT_STRENGTH", "1.0")),
 )
+
+
+ENSEMBLE = EnsembleConfig(
+    cnn_weight_control=float(os.environ.get("BB_CNN_W_CONTROL", "0.5")),
+    cnn_weight_target=float(os.environ.get("BB_CNN_W_TARGET", "0.0")),
+    ot_iters=int(os.environ.get("BB_OT_ITERS", "50")),
+    ot_tau=float(os.environ.get("BB_OT_TAU", "1.0")),
+    ot_strength=float(os.environ.get("BB_OT_STRENGTH", "1.0")),
+)
+MODE = os.environ.get("BB_MODE", "ensemble")
+
+
+def feature_model_probs(test_images, test_metadata) -> np.ndarray:
+    """(N, 2000) probabilities from the unchanged #3 pipeline (features, per-plate
+    robust z, per-source whitening, routing with EM recheck, LDA + boosting)."""
+    sys.path.insert(0, str(PROBST_DIR))
+    import joblib
+    from evaluate import predict as probst_predict, profiles
+    from features import extract_array
+    ids = np.array([(r[0], r[2]) for r in test_metadata], dtype=str).reshape(-1, 2)
+    source, plate = ids[:, 0], ids[:, 1]
+    model = joblib.load(PROBST_DIR / "models" / "model.joblib")
+    Z, W, tgt = profiles(extract_array(test_images), source, plate)
+    out = probst_predict(model, Z, W, tgt, source, plate, NUM_CLASSES) + 1e-6
+    return out / out.sum(1, keepdims=True)
 
 
 class Submission:
@@ -97,6 +126,11 @@ class Submission:
         if not len(test_images):
             return np.empty((0, NUM_CLASSES), dtype=np.float32)
         probs = self.network_probs(test_images, test_metadata, negcon_images, negcon_metadata)
+        if MODE == "ensemble" and self.post is not None:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            feat = feature_model_probs(test_images, test_metadata)
+            return ensemble_postprocess(feat, probs, test_metadata, ENSEMBLE)
         if self.post is None:
             return probs.astype(np.float32)
         return postprocess(probs, test_metadata, self.post)
